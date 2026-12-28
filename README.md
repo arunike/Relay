@@ -78,6 +78,22 @@ sh ~/Relay/scripts/uninstall.sh --purge  # also delete every state folder, inclu
 
 Uninstalling does not remove copies Relay already wrote into the agents’ histories.
 
+## Sync every folder
+
+```sh
+sh ~/Relay/scripts/install.sh --all
+```
+
+This replaces the per-folder jobs with one job. It finds every folder, including subfolders and your home folder, where you use Claude Code, Codex, Copilot CLI or OpenCode. You don’t set up new folders. Folders in the system temp directory are ignored.
+
+- Every installed agent is included. When an agent is added to a folder that is already synced, the synced chats are copied to it, and its own older sessions are left alone.
+- A macOS notification appears when a chat stops syncing or cannot be read. `status-all` lists those chats with the reason, along with chats that are waiting for a reply.
+- In a folder Relay has not synced before, only chats created or continued after you turned this on are copied.
+- To see every folder, run `python3 ~/.local/opt/relay-preview/relay.py status-all`. Use Python 3.11 or newer.
+- Before `restore`, `enable-delete` or `disable-delete`, run `relay.py stop-all`, then `relay.py start-all` afterwards.
+- To upgrade, run the `--all` command again.
+- To delete a chat everywhere when you delete it in one agent, run `relay.py enable-delete-all`. It takes effect without a restart, and also deletes copies of chats you removed earlier. `disable-delete-all` turns it off. The safeguards under “Deletion propagation” still apply. There is no age limit, so an agent’s own automatic cleanup also counts as a deletion. Claude Code removes chats after 30 days by default; set `cleanupPeriodDays` in `~/.claude/settings.json` to a large number first.
+
 ## Everyday use
 
 1. Start a conversation in any agent from the project folder, and wait for at least one reply.

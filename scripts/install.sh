@@ -1,5 +1,6 @@
 #!/bin/sh
 # Run from the project you want to monitor. No sudo, shell profile edits or downloads.
+#   sh scripts/install.sh --all       one job that finds and syncs every folder with chats (Claude Code, OpenCode)
 #   sh scripts/install.sh             install, or add this project to an existing install
 #   sh scripts/install.sh --upgrade   replace the installed code and restart every registered project
 set -eu
@@ -9,9 +10,12 @@ src="$repo/src"
 project=$(pwd -P)
 dest="$HOME/.local/opt/relay-preview"
 upgrade=0
+all=0
 [ "${1:-}" = --upgrade ] && upgrade=1
+[ "${1:-}" = --all ] && { all=1; upgrade=1; }
+auto="$HOME/Library/LaunchAgents/local.relay.auto.plist"
 [ "$(uname -s)" = Darwin ] || { echo 'Use relay.py watch on Linux. This installer requires macOS.'; exit 1; }
-[ "$project" != "$repo" ] && [ "$project" != "$HOME" ] && [ "$project" != / ] || { echo 'Run from a separate project directory.'; exit 1; }
+[ "$all" = 1 ] || [ -f "$auto" ] || { [ "$project" != "$repo" ] && [ "$project" != "$HOME" ] && [ "$project" != / ]; } || { echo 'Run from a separate project directory.'; exit 1; }
 
 # macOS ships Python 3.9 as python3. Relay needs 3.11 or newer.
 py=
@@ -42,7 +46,7 @@ fi
 agents=${agents#,}
 case "$agents" in *,*) ;; *) echo "Found only: ${agents:-none}. Relay needs at least two agents."; exit 1;; esac
 
-files="relay.py native.py titles.py launchd.py"
+files="relay.py native.py titles.py launchd.py auto.py"
 if [ -d "$dest" ]; then
   same=1
   for f in $files; do cmp -s "$src/$f" "$dest/$f" || same=0; done
@@ -69,6 +73,22 @@ else
   for f in $files; do cp "$src/$f" "$dest/"; done
   cp "$repo/README.md" "$dest/"
   rsync -a --exclude __pycache__ "$src/session_migrate" "$dest/"
+fi
+
+if [ "$all" = 1 ]; then
+  # Stop the per-folder jobs first; they hold the locks the single job needs.
+  for plist in "$HOME"/Library/LaunchAgents/local.relay.*.plist; do
+    [ -f "$plist" ] && [ "$plist" != "$auto" ] || continue
+    launchctl bootout "gui/$(id -u)/$(basename "$plist" .plist)" >/dev/null 2>&1 || true
+    rm -f "$plist"
+  done
+  [ -f "$auto" ] || "$py" "$dest/relay.py" start-all
+  echo 'Watching every folder with chats. Deletion propagation keeps its current setting, off by default.'
+  exit 0
+fi
+if [ -f "$auto" ]; then
+  echo 'The all-folders job is installed and already covers this folder.'
+  exit 0
 fi
 
 state=$("$py" "$dest/relay.py" status "$project" 2>/dev/null) || state=

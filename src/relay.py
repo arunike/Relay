@@ -5,7 +5,7 @@ import argparse, fcntl, hashlib, json, os, sqlite3, time, uuid, zlib
 from pathlib import Path
 from native import FORMATS, OC, Busy, Stores, join, new_id, utc
 import titles
-from launchd import service
+from launchd import service, notify
 
 DAY = 86400
 DELETES_PER_DAY = 3
@@ -176,13 +176,18 @@ class Engine:
         ).fetchone()
         return zlib.decompress(r[0]) if r else None
 
-    def init(self, deletes=False, existing=False, quiet=60, grace=120):
+    def init(self, deletes=False, existing=False, quiet=60, grace=120, since=None):
         if self.state is not None:
             raise ValueError("already configured")
         ignored = (
             []
             if existing
-            else [name(a, i) for a in self.st.agents for i in self.st.scan(a)]
+            else [
+                name(a, i)
+                for a in self.st.agents
+                for i, (_, t) in self.st.scan(a).items()
+                if since is None or t < since
+            ]
         )
         self.state = dict(
             project=str(self.st.project),
@@ -195,6 +200,30 @@ class Engine:
         )
         if OC in self.st.agents:
             self.state["oc_store"] = self.st.db.stat().st_ino
+        self.save()
+
+    def add_agents(self, st, since):
+        """Start syncing more agents. Their existing sessions older than since stay put."""
+        added = [a for a in st.agents if a not in self.state["agents"]]
+        ignored = [
+            name(a, i)
+            for a in added
+            for i, (_, t) in st.scan(a).items()
+            if t < since
+        ]
+        for x in self.state["groups"].values():
+            if x.get("deleted") or not x["rows"]:
+                continue
+            for a in added:
+                i = new_id(a)
+                x["members"][a] = dict(
+                    id=i, path=st.target(a, i, x["rows"]), sha=None, title=None
+                )
+        self.state["ignored"] += ignored
+        self.state["agents"] = st.agents
+        if OC in added:
+            self.state["oc_store"] = st.db.stat().st_ino
+        self.st = st
         self.save()
 
     def discover(self, index, now):
@@ -533,6 +562,33 @@ def watch(e, interval=15):
             time.sleep(interval * 4)
 
 
+def every_folder(action):
+    from auto import Supervisor, installed_agents
+
+    home = Path.home().resolve()
+    root = home / ".local/share/relay-sync"
+    script = Path(__file__).resolve()
+    if action == "start-all":
+        return service("start", root / "auto", None, script)
+    if action == "stop-all":
+        return service("stop", root / "auto", None, script)
+    supervisor = Supervisor(home, installed_agents(home), notify=notify)
+    if action == "watch-all":
+        return supervisor.watch()
+    if action.endswith("-delete-all"):
+        deletes = action.startswith("enable")
+        supervisor.set_deletes(deletes)
+        print("Deletion propagation", deletes, "for every folder")
+        return
+    for project in sorted(supervisor.registered()):
+        state = load(connect(supervisor.folder(project) / "relay.sqlite"))
+        print(project, "" if project.is_dir() else "(missing)")
+        for x in state["groups"].values():
+            print("   ", x["status"], len(x["rows"]), "messages", repr(x.get("title") or ""))
+        for key, reason in state.get("skipped", {}).items():
+            print("    not synced:", key.replace(":", " "), "-", reason)
+
+
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
@@ -548,9 +604,15 @@ def main():
             "stop",
             "enable-delete",
             "disable-delete",
+            "watch-all",
+            "start-all",
+            "stop-all",
+            "status-all",
+            "enable-delete-all",
+            "disable-delete-all",
         ],
     )
-    p.add_argument("project", type=Path)
+    p.add_argument("project", type=Path, nargs="?", help="not used by the -all actions")
     p.add_argument("--agents", default="claude,codex,copilot,opencode")
     p.add_argument("--id")
     p.add_argument(
@@ -559,6 +621,10 @@ def main():
         help="include old sessions as independent threads",
     )
     args = p.parse_args()
+    if args.action.endswith("-all"):
+        return every_folder(args.action)
+    if args.project is None:
+        p.error("project is required")
     project = args.project.expanduser().resolve()
     home = Path.home().resolve()
     folder = home / ".local/share/relay-sync" / digest(str(project).encode())[:18]

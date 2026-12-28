@@ -64,7 +64,7 @@ def visible(s, agent=None):
     return rows
 
 
-def encode(agent, sid, project, rows, **opts):
+def encode(agent, sid, project, rows, title=None, **opts):
     events = tuple(
         Event(EventKind.MESSAGE, Provenance(n), Role(r), t, x)
         for n, (r, x, t) in enumerate(rows)
@@ -78,12 +78,12 @@ def encode(agent, sid, project, rows, **opts):
         rows[0][2],
         None,
         None,
-        None,
+        title,
         events,
         len(events),
     )
     if agent == OC:
-        opts.setdefault("title", rows[0][1][:70].replace("\n", " "))
+        opts.setdefault("title", title or rows[0][1][:70].replace("\n", " "))
     return FORMATS[agent].serialize(s, session_id=sid, cwd=project, **opts)[0]
 
 
@@ -242,18 +242,22 @@ class Stores:
         )
 
     def codex_index(self, sid):
-        """Ask Codex to index a rollout Relay wrote.
+        # Codex builds its thread index from rollout files once. Files added later
+        # stay out of the picker until something reads them through app-server.
+        return self.codex_request("thread/read", dict(threadId=sid, includeTurns=False))
 
-        Codex builds its thread index from rollout files once. Files added later
-        stay out of the picker until something reads them through app-server.
-        Returns False when Codex is unavailable or refuses.
-        """
+    def codex_rename(self, sid, title):
+        # A Codex rename lives in its index and database, never in the rollout.
+        return self.codex_request("thread/name/set", dict(threadId=sid, name=title))
+
+    def codex_request(self, method, params):
+        """Send one app-server request. False when Codex is unavailable or refuses."""
         if not self.codex_bin:
             return False
         lines = [
             dict(id=0, method="initialize", params=dict(clientInfo=dict(name="relay", version="0.2"))),
             dict(method="initialized"),
-            dict(id=1, method="thread/read", params=dict(threadId=sid, includeTurns=False)),
+            dict(id=1, method=method, params=params),
         ]
         try:
             p = subprocess.Popen(
@@ -324,8 +328,8 @@ class Stores:
             f.seek(0)
             return f.read()
 
-    def encode(self, a, sid, rows):
-        return encode(a, sid, self.project, rows, **self.writer_options(a))
+    def encode(self, a, sid, rows, title=None):
+        return encode(a, sid, self.project, rows, title, **self.writer_options(a))
 
     def writer_options(self, a):
         if a == OC:
@@ -439,6 +443,10 @@ class Stores:
         return self.safe(a, path).read_bytes()
 
     def parse(self, a, sid, data):
+        return self.read(a, sid, data)[0]
+
+    def read(self, a, sid, data):
+        """The visible rows and the title stored in this copy."""
         with tempfile.NamedTemporaryFile(
             suffix=".json" if a == OC else ".jsonl", dir=self.scratch
         ) as f:
@@ -447,7 +455,7 @@ class Stores:
             s = READ[a](Path(f.name))
         if s.cwd != self.project or s.session_id != sid:
             raise ValueError("identity mismatch")
-        return visible(s, a)
+        return visible(s, a), s.title
 
     def absent(self, a, path):
         if a == OC:

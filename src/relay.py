@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Relay: project-bound transcript replication for terminal coding agents."""
 
-import argparse, fcntl, hashlib, json, os, plistlib, sqlite3, subprocess, sys, time, uuid, zlib
+import argparse, fcntl, hashlib, json, os, sqlite3, time, uuid, zlib
 from pathlib import Path
 from native import FORMATS, OC, Busy, Stores, join, new_id, utc
+import titles
+from launchd import service
 
 DAY = 86400
 CLEANUP_AGE = 25 * DAY
@@ -73,6 +75,7 @@ class Engine:
         }
         self.saved_meta = None
         self.rejected = {}
+        self.codex_names = titles.CodexNames(st.home)
         if self.state and (
             self.state["project"] != str(st.project)
             or self.state["agents"] != st.agents
@@ -170,6 +173,7 @@ class Engine:
                             id=i,
                             path=p if a == b else self.st.target(b, i, rows),
                             sha=digest(data) if a == b else None,
+                            title=None,
                         )
                     self.rejected.pop(name(a, sid), None)
                     groups[g] = dict(members=members, rows=rows, status="new")
@@ -315,10 +319,11 @@ class Engine:
         if x["status"] == "synced" and all(
             m.get("stamp") == list(index[a].get(m["id"], ("missing",)))
             for a, m in members.items()
-        ):
+        ) and not titles.renamed_outside_files(self.codex_names, members):
             return
         source = x["rows"]
         copies = {}
+        seen = {}
         for a, m in members.items():
             p = m["path"]
             entry = index[a].get(m["id"])
@@ -333,7 +338,8 @@ class Engine:
             elif self.st.absent(a, p):
                 continue
             raw = self.st.raw(a, p)
-            rows = self.st.parse(a, m["id"], raw)
+            rows, stored = self.st.read(a, m["id"], raw)
+            seen[a] = titles.current(self.codex_names, a, m["id"], stored)
             if not rows or rows[-1][0] != "assistant":
                 x["status"] = "waiting for reply"
                 return
@@ -350,12 +356,15 @@ class Engine:
                 return
             copies[a] = (raw, rows)
         x["rows"] = source
+        title = x["title"] = titles.agreed(x, seen, index)
         self.save(g)
         waiting = []
         for a, m in members.items():
             old, rows = copies.get(a, (None, []))
             if len(rows) < len(source):
-                data = self.st.encode(a, m["id"], source[len(rows) :])
+                # Only a new copy carries its title in the encoding. An appended
+                # delta must stay pure turns, so a rename is written separately.
+                data = self.st.encode(a, m["id"], source[len(rows) :], title if old is None else None)
                 if old is not None:
                     data = join(a, old, data)
                 if text(self.st.parse(a, m["id"], data)) != text(source):
@@ -367,9 +376,22 @@ class Engine:
                     waiting.append(a + ": " + str(e))
                     continue
                 old = self.st.raw(a, m["path"])
-                if text(self.st.parse(a, m["id"], old)) != text(source):
+                back, stored = self.st.read(a, m["id"], old)
+                if text(back) != text(source):
                     raise RuntimeError("readback mismatch")
+                seen[a] = titles.current(self.codex_names, a, m["id"], stored)
                 log(g, "updated", a)
+            if title and seen.get(a) != title:
+                try:
+                    renamed = titles.write(self.st, a, m, title, old)
+                except Busy as e:
+                    waiting.append(a + ": " + str(e))
+                    continue
+                if renamed is not None:
+                    old = renamed
+                    seen[a] = title
+                    log(g, "renamed", a)
+            m["title"] = seen.get(a)
             if m["sha"] != digest(old):
                 self.snapshot(g, a, old)
                 m["sha"] = digest(old)
@@ -424,49 +446,6 @@ def watch(e, interval=15):
             time.sleep(interval * 4)
 
 
-def service(action, folder, project):
-    if sys.platform != "darwin":
-        raise SystemExit("Background service requires macOS. Use watch here.")
-    label = "local.relay." + folder.name
-    plist = Path.home() / "Library/LaunchAgents" / (label + ".plist")
-    domain = "gui/" + str(os.getuid())
-    if action == "stop":
-        # bootout fails when the job is already unloaded; the plist must still go.
-        subprocess.run(["launchctl", "bootout", domain + "/" + label], capture_output=True)
-        plist.unlink(missing_ok=True)
-        return
-    plist.parent.mkdir(exist_ok=True, parents=True)
-    if plist.exists():
-        raise SystemExit("Already configured. Use stop first.")
-    data = dict(
-        Label=label,
-        ProgramArguments=[
-            sys.executable,
-            str(Path(__file__).resolve()),
-            "watch",
-            str(project),
-        ],
-        RunAtLoad=True,
-        KeepAlive=True,
-        ThrottleInterval=30,
-        ProcessType="Background",
-        LowPriorityIO=True,
-        Nice=10,
-        StandardOutPath=str(folder / "log"),
-        StandardErrorPath=str(folder / "log"),
-        # launchd starts jobs with a minimal environment. HOME pins the job to the
-        # histories it was set up for, and PATH lets it find opencode and codex.
-        EnvironmentVariables={"PATH": os.environ["PATH"], "HOME": str(Path.home())},
-    )
-    with plist.open("xb") as f:
-        plistlib.dump(data, f)
-    try:
-        subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
-    except Exception:
-        plist.unlink()
-        raise
-
-
 def main():
     os.umask(0o077)
     p = argparse.ArgumentParser(description=__doc__)
@@ -498,7 +477,7 @@ def main():
     folder = home / ".local/share/relay-sync" / digest(str(project).encode())[:18]
     db = folder / "relay.sqlite"
     if args.action == "stop":
-        return service("stop", folder, project)
+        return service("stop", folder, project, Path(__file__).resolve())
     if args.action == "init":
         if project in (home, Path("/")) or not project.is_dir():
             raise SystemExit("Choose one specific project directory.")
@@ -543,11 +522,12 @@ def main():
                     x["status"],
                     len(x["rows"]),
                     "messages",
+                    repr(x.get("title") or ""),
                     " ".join(a + "=" + m["id"] for a, m in x["members"].items()),
                 )
             return
         if args.action == "start":
-            return service("start", folder, project)
+            return service("start", folder, project, Path(__file__).resolve())
     defaults = {
         "CLAUDE_CONFIG_DIR": home / ".claude",
         "CODEX_HOME": home / ".codex",

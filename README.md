@@ -92,6 +92,8 @@ Uninstalling does not remove copies Relay already wrote into the agents’ histo
 
 Continue the conversation in any agent. When it goes quiet again, Relay copies the new turns to the other copies.
 
+**Renaming a conversation renames every copy.** Rename it in any agent, for example with `/rename` in Claude Code or Codex, and Relay gives the other copies the same title on its next pass. If two copies are renamed before Relay syncs, the copy changed most recently wins. Conversations Relay synced before title sync existed keep their current titles until you rename one.
+
 **Switch agents only after the last one has synced.** If you add turns to two copies before Relay syncs them, the copies disagree. Relay pauses that group and does not merge it.
 
 **Quit an agent before continuing its conversation elsewhere.** An agent that is still open keeps its own copy in memory, and it won’t see turns Relay adds. Relay also skips any copy whose file another program has open. Codex’s background service keeps a conversation’s file open for up to a few minutes after you quit, so a Codex copy can take that long to update.
@@ -161,20 +163,21 @@ Restoring a group rebuilds each missing copy from the version Relay last synced,
 | Agent | Reads | Writes | Picker visibility |
 | --- | --- | --- | --- |
 | Claude Code | `~/.claude/projects/<folder>/*.jsonl` | Appends records and a new `last-prompt` pointer | File scan by Claude Code |
-| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | Appends records, with your configured `model_provider` | Relay asks `codex app-server` to read the copy, which adds it to Codex’s index |
+| Codex | `~/.codex/sessions/**/rollout-*.jsonl` | Appends records, with your configured `model_provider`. Sets titles through `codex app-server`, since Codex keeps them in `session_index.jsonl` | Relay asks `codex app-server` to read the copy, which adds it to Codex’s index |
 | Copilot | `~/.copilot/session-state/<id>/events.jsonl` | Appends events, adds `workspace.yaml` | File scan by Copilot |
 | OpenCode 2.x | `opencode.db` (read only) | `opencode session export/import/delete --standalone` | Database |
 
-OpenCode 2.x won’t import a conversation whose ID already exists. So to add turns, Relay deletes the OpenCode copy and imports the longer version. If that import fails, Relay re-imports the old copy. The `--standalone` flag makes these commands run without your OpenCode background service.
+OpenCode 2.x won’t import a conversation whose ID already exists. So to add turns or change the title, Relay deletes the OpenCode copy and imports the longer version. If that import fails, Relay re-imports the old copy. The `--standalone` flag makes these commands run without your OpenCode background service.
 
 ## Privacy and limitations
 
-- Relay copies only the text you and the agent wrote. It skips tool calls, reasoning, attachments and formatting. Two messages in a row from the same side may be merged into one.
+- Relay copies only the text you and the agent wrote, plus the conversation’s title. It skips tool calls, reasoning, attachments and formatting. Two messages in a row from the same side may be merged into one.
 - Codex’s injected context messages, such as `<environment_context>`, are never copied.
 - Relay never runs commands that appear in a transcript.
 - Each state folder is readable only by you. Its SQLite database is **not encrypted**. It holds message text, IDs, and compressed copies of each agent’s history files for recovery, and those files can include tool output or secrets. Relay keeps its scratch files in the state folder too, not in the system temp folder.
 - Relay itself makes no network connections. When you continue a copy, that agent may send the conversation to its model provider under its own settings. `codex app-server` may contact OpenAI with your Codex login while it indexes a copy.
 - Relay syncs a conversation only when it was started in the exact project folder, has at least one finished reply, and has been quiet for 60 seconds. It pauses a group when a copy uses an unsupported format, was edited or compacted in its agent, or disagrees with another copy.
+- Title sync was tested live with Claude Code and Codex. For Copilot and OpenCode it follows the formats in the bundled Session Migrate code and has not been tested against the real agents. OpenCode 1.x copies keep the title they were created with.
 - Custom history locations (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `XDG_DATA_HOME`) are not supported.
 - Relay updates each agent separately, not all at once. If it crashes partway through a sync, some copies fall behind until the next pass catches them up.
 
@@ -201,7 +204,7 @@ The bundled code in `src/session_migrate/` is a subset of [Session Migrate 0.13.
 
 | Folder | Holds |
 | --- | --- |
-| `src/` | The code Relay runs: `relay.py`, `native.py` and the bundled `session_migrate/` |
+| `src/` | The code Relay runs: `relay.py` (sync), `native.py` (agent formats), `titles.py` (chat titles), `launchd.py` (background job) and the bundled `session_migrate/` |
 | `scripts/` | `install.sh` and `uninstall.sh` |
 | `tests/` | The tests, the live agent harness, the stub model and the benchmark |
 

@@ -200,6 +200,7 @@ class Engine:
     def discover(self, index, now):
         groups = self.state["groups"]
         known = set(self.state["ignored"])
+        skipped = self.state.setdefault("skipped", {})
         for x in groups.values():
             known.update(name(a, m["id"]) for a, m in x["members"].items())
         for a, files in index.items():
@@ -214,12 +215,12 @@ class Engine:
                 try:
                     data = self.st.raw(a, p)
                     rows = self.st.parse(a, sid, data)
-                    if (
-                        not rows
-                        or rows[0][0] != "user"
-                        or rows[-1][0] != "assistant"
-                        or self.st.unfinished(a, data)
-                    ):
+                    reason = self.not_ready(a, rows, data)
+                    if reason is not None:
+                        if reason:
+                            skipped[name(a, sid)] = reason
+                        else:
+                            skipped.pop(name(a, sid), None)
                         continue
                     g = uuid.uuid4().hex[:16]
                     members = {}
@@ -232,12 +233,30 @@ class Engine:
                             title=None,
                         )
                     self.rejected.pop(name(a, sid), None)
+                    skipped.pop(name(a, sid), None)
                     groups[g] = dict(members=members, rows=rows, status="new")
                     self.snapshot(g, a, data)
                     self.save(g)
                     log(g, "detected", a)
                 except Exception as e:
+                    skipped[name(a, sid)] = "error: " + type(e).__name__ + ": " + str(e)[:160]
                     log("skip", a, sid, type(e).__name__)
+        for key in list(skipped):
+            a, sid = key.split(":", 1)
+            if key in known or sid not in index.get(a, {}):
+                del skipped[key]
+
+    def not_ready(self, a, rows, data):
+        """Why this chat cannot be synced yet, "" if it holds no chat, None if ready."""
+        if not rows:
+            return ""
+        if rows[0][0] != "user":
+            return "does not start with your message"
+        if rows[-1][0] != "assistant":
+            return "no reply at the end yet"
+        if self.st.unfinished(a, data):
+            return "reply still running tools"
+        return None
 
     def tick(self):
         now = time.time()
@@ -574,6 +593,8 @@ def main():
             con.close()
         agents = state["agents"]
         if args.action == "status":
+            for key, reason in state.get("skipped", {}).items():
+                print("not synced:", key.replace(":", " "), "-", reason)
             print(
                 "Project",
                 project,

@@ -128,7 +128,6 @@ Relay can see that a copy is gone, but not why. It treats a missing copy as a de
 - In one pass, exactly one copy of exactly one conversation is missing. If more copies are missing at once, Relay blocks each group with a missing copy and deletes nothing.
 - The copy stays missing for at least two minutes.
 - No other copy in the group has changed since the last sync, and no program has one open.
-- The missing copy changed within the last 25 days. An older copy may have been removed by the agent’s own cleanup, such as Claude Code’s `cleanupPeriodDays`.
 - Fewer than three deletions have been carried to other agents in the last 24 hours.
 
 A blocked group stops syncing until you restore it (see below) or delete its remaining copies yourself.

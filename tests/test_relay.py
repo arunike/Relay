@@ -318,16 +318,16 @@ class Regressions(Base):
         self.assertNotIn("deleted", x)
         self.assertTrue(self.s.scan("codex"))
 
-    def test_old_missing_copy_treated_as_cleanup(self):
+    def test_deleting_an_old_chat_still_spreads(self):
         self.start()
         p = self.send("claude")
         g, x = self.group()
-        x["members"]["claude"]["stamp"][1] -= 40 * 86400
+        x["members"]["claude"]["stamp"][1] -= 400 * 86400
         Path(p).unlink()
         self.e.tick()
         self.e.tick()
-        self.assertIn("automatic cleanup", x["status"])
-        self.assertTrue(self.s.scan("codex"))
+        self.assertEqual(x["status"], "trash")
+        self.assertFalse(self.s.scan("codex"))
 
     def test_daily_deletion_limit(self):
         self.start()

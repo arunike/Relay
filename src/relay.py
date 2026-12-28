@@ -8,7 +8,6 @@ import titles
 from launchd import service
 
 DAY = 86400
-CLEANUP_AGE = 25 * DAY
 DELETES_PER_DAY = 3
 
 
@@ -303,12 +302,6 @@ class Engine:
             return
         a = missing[g][0]
         m = x["members"][a]
-        stamp = m.get("stamp") or []
-        if len(stamp) == 2 and now - stamp[1] > CLEANUP_AGE:
-            # Clients prune old transcripts on their own, for example Claude Code
-            # after cleanupPeriodDays (30 by default). Do not spread that.
-            x.update(status="old copy missing, possibly automatic cleanup", blocked=True)
-            return
         recent = [d for d in self.state.get("deletions", []) if now - d < DAY]
         if len(recent) >= DELETES_PER_DAY:
             # Separate cleanups can arrive one per pass and slip past the

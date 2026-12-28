@@ -1,7 +1,7 @@
 #!/bin/sh
 # Stops every Relay project and removes the installed code.
-#   sh uninstall.sh           keep each project's state (mappings and recovery copies)
-#   sh uninstall.sh --purge   also delete that state; recovery is then impossible
+#   sh scripts/uninstall.sh           keep each project's state (mappings and recovery copies)
+#   sh scripts/uninstall.sh --purge   also delete that state; recovery is then impossible
 # Mirrored conversations already written into each agent's history stay where they are.
 set -eu
 [ "$(uname -s)" = Darwin ] || { echo 'This script is for macOS.'; exit 1; }

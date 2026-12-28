@@ -2,6 +2,7 @@ import os, unittest, tempfile, shutil, time
 from pathlib import Path
 
 os.environ.setdefault("RELAY_CODEX_BIN", "")
+import srcpath  # noqa: F401
 from relay import Engine, text
 from native import Stores, FORMATS, OC, new_id, utc, join, encode
 

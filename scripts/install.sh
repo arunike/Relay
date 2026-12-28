@@ -1,16 +1,17 @@
 #!/bin/sh
 # Run from the project you want to monitor. No sudo, shell profile edits or downloads.
-#   sh install.sh             install, or add this project to an existing install
-#   sh install.sh --upgrade   replace the installed code and restart every registered project
+#   sh scripts/install.sh             install, or add this project to an existing install
+#   sh scripts/install.sh --upgrade   replace the installed code and restart every registered project
 set -eu
 umask 077
-src=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
+repo=$(CDPATH= cd "$(dirname "$0")/.." && pwd -P)
+src="$repo/src"
 project=$(pwd -P)
 dest="$HOME/.local/opt/relay-preview"
 upgrade=0
 [ "${1:-}" = --upgrade ] && upgrade=1
 [ "$(uname -s)" = Darwin ] || { echo 'Use relay.py watch on Linux. This installer requires macOS.'; exit 1; }
-[ "$project" != "$src" ] && [ "$project" != "$HOME" ] && [ "$project" != / ] || { echo 'Run from a separate project directory.'; exit 1; }
+[ "$project" != "$repo" ] && [ "$project" != "$HOME" ] && [ "$project" != / ] || { echo 'Run from a separate project directory.'; exit 1; }
 
 # macOS ships Python 3.9 as python3. Relay needs 3.11 or newer.
 py=
@@ -41,16 +42,18 @@ fi
 agents=${agents#,}
 case "$agents" in *,*) ;; *) echo "Found only: ${agents:-none}. Relay needs at least two agents."; exit 1;; esac
 
-files="relay.py native.py README.md"
+files="relay.py native.py"
 if [ -d "$dest" ]; then
   same=1
   for f in $files; do cmp -s "$src/$f" "$dest/$f" || same=0; done
+  cmp -s "$repo/README.md" "$dest/README.md" || same=0
   diff -rq -x __pycache__ "$src/session_migrate" "$dest/session_migrate" >/dev/null 2>&1 || same=0
   if [ "$same" = 0 ]; then
     [ "$upgrade" = 1 ] || { echo "A different version is installed in $dest. Rerun with --upgrade."; exit 1; }
     new="$dest.new.$$"
     mkdir -p "$new"
     for f in $files; do cp "$src/$f" "$new/"; done
+    cp "$repo/README.md" "$new/"
     rsync -a --exclude __pycache__ "$src/session_migrate" "$new/"
     rm -rf "$dest.old"
     mv "$dest" "$dest.old" && mv "$new" "$dest" && rm -rf "$dest.old"
@@ -64,6 +67,7 @@ if [ -d "$dest" ]; then
 else
   mkdir -p "$dest"
   for f in $files; do cp "$src/$f" "$dest/"; done
+  cp "$repo/README.md" "$dest/"
   rsync -a --exclude __pycache__ "$src/session_migrate" "$dest/"
 fi
 

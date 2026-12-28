@@ -45,7 +45,7 @@ All agent testing ran offline in isolated home folders, against a local stub mod
 
    ```bash
    cd /path/to/your/project
-   sh ~/Relay/install.sh
+   sh ~/Relay/scripts/install.sh
    ```
 
 The installer:
@@ -64,7 +64,7 @@ To sync another project, run the installer again from that project folder. Relay
 
 ```bash
 cd /path/to/your/project
-sh ~/Relay/install.sh --upgrade
+sh ~/Relay/scripts/install.sh --upgrade
 ```
 
 An upgrade replaces the installed code and restarts Relay for every project you installed it in. A state folder from 0.1 is converted the first time 0.2 starts.
@@ -72,8 +72,8 @@ An upgrade replaces the installed code and restarts Relay for every project you 
 ### Uninstall
 
 ```bash
-sh ~/Relay/uninstall.sh          # stop Relay in every project, remove the code, keep state folders
-sh ~/Relay/uninstall.sh --purge  # also delete every state folder, including recovery data
+sh ~/Relay/scripts/uninstall.sh          # stop Relay in every project, remove the code, keep state folders
+sh ~/Relay/scripts/uninstall.sh --purge  # also delete every state folder, including recovery data
 ```
 
 Uninstalling does not remove copies Relay already wrote into the agents’ histories.
@@ -181,20 +181,29 @@ OpenCode 2.x won’t import a conversation whose ID already exists. So to add tu
 ## Testing
 
 ```bash
-python3.13 -m unittest -v test_relay
+cd ~/Relay
+python3.13 -m unittest discover -v -s tests
 ```
 
-These tests use temporary folders and made-up conversations. When `opencode` is installed, the OpenCode test runs it in a temporary home folder.
+The live agent tests are skipped unless you opt in (see below). The other tests use temporary folders and made-up conversations. When `opencode` is installed, the OpenCode test runs it in a temporary home folder.
 
-The live agent tests run the real agents through a pseudo-terminal. Each agent runs in its own temporary home folder and talks to `stubmodel.py`, a fake local model. Any other network traffic goes to a proxy that answers nothing. The tests never read your real histories.
+The live agent tests run the real agents through a pseudo-terminal. Each agent runs in its own temporary home folder and talks to `tests/stubmodel.py`, a fake local model. Any other network traffic goes to a proxy that answers nothing. The tests never read your real histories.
 
 ```bash
-RELAY_NATIVE=1 python3.13 -m unittest -v test_native
+RELAY_NATIVE=1 python3.13 -m unittest discover -v -s tests -p test_native.py
 ```
 
-`bench.py` measures how long a sync takes on made-up histories.
+`tests/bench.py` measures how long a sync takes on made-up histories.
 
-The bundled code in `session_migrate/` is a subset of [Session Migrate 0.13.0](https://github.com/xhluca/session-migrate) by xhluca. See [its MIT license](session_migrate/LICENSE).
+The bundled code in `src/session_migrate/` is a subset of [Session Migrate 0.13.0](https://github.com/xhluca/session-migrate) by xhluca. See [its MIT license](src/session_migrate/LICENSE).
+
+## Repository layout
+
+| Folder | Holds |
+| --- | --- |
+| `src/` | The code Relay runs: `relay.py`, `native.py` and the bundled `session_migrate/` |
+| `scripts/` | `install.sh` and `uninstall.sh` |
+| `tests/` | The tests, the live agent harness, the stub model and the benchmark |
 
 ## License
 

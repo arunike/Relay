@@ -8,6 +8,7 @@ the real home folder, and model traffic goes to stubmodel.py.
 import os, shutil, tempfile, time, unittest
 from pathlib import Path
 
+import srcpath  # noqa: F401
 from nativeharness import Sandbox, binary
 from native import Stores
 from relay import Engine, text

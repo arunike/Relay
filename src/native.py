@@ -329,6 +329,13 @@ class Stores:
             return f.read()
 
     def encode(self, a, sid, rows, title=None):
+        if a == "copilot" and rows and rows[0][0] == "assistant":
+            # The rest of a reply that grew after a sync. Copilot's writer needs a
+            # user message first, so encode behind a placeholder and drop it.
+            data = encode(a, sid, self.project, [["user", ".", rows[0][2]]] + rows, title)
+            lines = data.splitlines(keepends=True)
+            first = next(i for i, l in enumerate(lines) if json.loads(l).get("type") == "user.message")
+            return b"".join(lines[:first] + lines[first + 1 :])
         return encode(a, sid, self.project, rows, title, **self.writer_options(a))
 
     def writer_options(self, a):
@@ -456,6 +463,22 @@ class Stores:
         if s.cwd != self.project or s.session_id != sid:
             raise ValueError("identity mismatch")
         return visible(s, a), s.title
+
+    def unfinished(self, a, data):
+        """True while the last reply is still waiting on a tool, so more text is coming."""
+        if a == "claude":
+            for line in reversed(data.splitlines()):
+                if b'"assistant"' not in line:
+                    continue
+                r = json.loads(line)
+                if r.get("type") == "assistant" and not r.get("isSidechain"):
+                    return r.get("message", {}).get("stop_reason") == "tool_use"
+        elif a == OC:
+            for m in reversed(json.loads(data, strict=False)["messages"]):
+                info = m.get("info", m)
+                if "assistant" in (info.get("role"), m.get("type")):
+                    return info.get("finish") == "tool-calls"
+        return False
 
     def absent(self, a, path):
         if a == OC:

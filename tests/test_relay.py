@@ -1,4 +1,4 @@
-import os, unittest, tempfile, shutil, time
+import json, os, unittest, tempfile, shutil, time
 from pathlib import Path
 
 os.environ.setdefault("RELAY_CODEX_BIN", "")
@@ -397,6 +397,105 @@ class Regressions(Base):
         finally:
             relay.time.sleep = real
         self.assertEqual(len(calls), 2)
+
+    def test_reply_that_grows_after_a_sync_keeps_syncing(self):
+        # A long tool call can leave a transcript quiet for over a minute mid-turn,
+        # so Relay syncs a half-finished reply. When the agent then writes more of
+        # that reply, the merged last row grows instead of new rows appearing.
+        self.start()
+        p = self.send("claude", "Long task")
+        g, x = self.group()
+        self.verify(x, 2)
+        m = x["members"]["claude"]
+        old = self.s.raw("claude", p)
+        more = [["assistant", "Rest of the same reply", utc()]]
+        self.s.put("claude", p, join("claude", old, self.s.encode("claude", m["id"], more)), old)
+        self.e.tick()
+        self.assertEqual(x["rows"][1][1], "Reply ✓\nRest of the same reply")
+        self.verify(x, 2)
+        self.reply("claude", x, "Next question")
+        self.e.tick()
+        self.verify(x, 4)
+
+
+    def test_replies_after_a_stale_leaf_marker_are_read(self):
+        # Claude Code can write the last-prompt leaf before the reply it belongs to.
+        self.start()
+        p = self.send("claude")
+        first = [json.loads(l) for l in Path(p).read_bytes().splitlines()]
+        sid = Path(p).stem
+        asked, answered = self.s.encode("claude", sid, turn("Next")), None
+        old = Path(p).read_bytes()
+        lines = join("claude", old, asked)[len(old):].splitlines()
+        records = [json.loads(l) for l in lines]
+        records = [r for r in records if r.get("type") in ("user", "assistant")]
+        question, answered = records[-2], records[-1]
+        marker = dict(type="last-prompt", leafUuid=question["uuid"], sessionId=sid)
+        with open(p, "ab") as f:
+            for r in (question, marker, answered):
+                f.write(json.dumps(r).encode() + b"\n")
+        rows = self.s.parse("claude", sid, Path(p).read_bytes())
+        self.assertEqual([r[0] for r in rows], ["user", "assistant"] * 2)
+
+
+    def test_half_copied_reply_does_not_split_the_group(self):
+        # A reply is copied early, finishes in its own agent, and the other side
+        # has meanwhile continued from the shorter copy.
+        self.start()
+        self.send("claude")
+        g, x = self.group()
+        for first, other in (("claude", "codex"), ("codex", "claude")):
+            with self.subTest(grown=first):
+                n = len(x["rows"])
+                self.grow(first, x, "the rest of the reply")
+                self.reply(other, x, "Continued in " + other)
+                self.e.tick()
+                self.assertEqual(x["status"], "synced")
+                self.assertEqual(len(x["rows"]), n + 2)
+                self.assertIn("the rest of the reply", x["rows"][n - 1][1])
+                # Later turns keep flowing both ways despite the shorter copy.
+                for k, a in enumerate((other, first)):
+                    self.reply(a, x, "Later " + a)
+                    self.e.tick()
+                    self.assertEqual(x["status"], "synced")
+                    self.assertEqual(len(x["rows"]), n + 4 + 2 * k)
+                    for b, m in x["members"].items():
+                        rows = self.s.parse(b, m["id"], self.s.raw(b, m["path"]))
+                        self.assertEqual(len(rows), len(x["rows"]))
+
+    def test_reply_still_running_tools_is_not_copied(self):
+        self.start()
+        p = Path(self.send("claude"))
+        records = [json.loads(l) for l in p.read_bytes().splitlines()]
+        last = [r for r in records if r.get("type") == "assistant"][-1]
+        last["message"]["stop_reason"] = "tool_use"
+        p.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in records))
+        self.e.tick()
+        self.assertEqual(self.e.state["groups"], {})
+        last["message"]["stop_reason"] = "end_turn"
+        p.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in records))
+        os.utime(p, (time.time() - 5, time.time() - 5))
+        self.verify(self.group()[1], 2)
+
+    def grow(self, a, x, more):
+        m = x["members"][a]
+        old = self.s.raw(a, m["path"])
+        extra = self.s.encode(a, m["id"], turn("x") )
+        data = join(a, old, extra)
+        added = [json.loads(l) for l in data[len(old):].splitlines()]
+        kept = []
+        for r in added:
+            blob = json.dumps(r)
+            if a == "claude" and r.get("type") == "assistant":
+                r["parentUuid"] = [
+                    json.loads(l) for l in old.splitlines() if b'"uuid"' in l
+                ][-1]["uuid"]
+                kept.append(json.loads(json.dumps(r).replace("Reply \\u2713", more).replace("Reply \u2713", more)))
+            elif a == "codex" and "Reply" in blob:
+                kept.append(json.loads(blob.replace("Reply \\u2713", more)))
+        if a == "claude":
+            kept.append(dict(type="last-prompt", leafUuid=kept[-1]["uuid"], sessionId=m["id"]))
+        self.s.put(a, m["path"], old + b"".join(json.dumps(r).encode() + b"\n" for r in kept), old)
 
 
 class Isolation(Base):

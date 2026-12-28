@@ -358,6 +358,34 @@ def project_directory_name(cwd: Path) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", resolved) or "-"
 
 
+def _leaf_after_marker(
+    records: list[JsonlRecord],
+    candidates: list[JsonlRecord],
+    by_uuid: dict[str, JsonlRecord],
+    recorded_leaf: str,
+) -> str:
+    """Claude can write the leaf marker before the replies that continue from it."""
+
+    marker = max(
+        index
+        for index, record in enumerate(records)
+        if record.value.get("type") == "last-prompt"
+        and record.value.get("leafUuid") == recorded_leaf
+    )
+    positions = {id(record): index for index, record in enumerate(records)}
+    for record in reversed(candidates):
+        if positions[id(record)] < marker:
+            break
+        cursor: str | None = string(record.value.get("uuid"))
+        seen: set[str] = set()
+        while cursor and cursor in by_uuid and cursor not in seen:
+            if cursor == recorded_leaf:
+                return string(record.value.get("uuid")) or recorded_leaf
+            seen.add(cursor)
+            cursor = string(by_uuid[cursor].value.get("parentUuid"))
+    return recorded_leaf
+
+
 def _active_conversation_records(records: list[JsonlRecord]) -> list[JsonlRecord]:
     candidates = [
         record
@@ -397,7 +425,11 @@ def _active_conversation_records(records: list[JsonlRecord]) -> list[JsonlRecord
     )
     if recorded_leaf and recorded_leaf not in by_uuid:
         raise SessionMigrateError("Claude last-prompt references a missing leaf UUID")
-    leaf_uuid = recorded_leaf or string(candidates[-1].value.get("uuid"))
+    leaf_uuid = (
+        _leaf_after_marker(records, candidates, by_uuid, recorded_leaf)
+        if recorded_leaf
+        else string(candidates[-1].value.get("uuid"))
+    )
     if not leaf_uuid or leaf_uuid not in by_uuid:
         return candidates
 

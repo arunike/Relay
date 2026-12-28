@@ -20,6 +20,58 @@ def text(rows):
     return [r[:2] for r in rows]
 
 
+def extension(old, new):
+    """Rows that turn a copy holding ``old`` into ``new``, or None if ``new`` doesn't continue it.
+
+    Adjacent same-role messages merge into one row, so a reply that grows after a
+    sync (more text after a long tool call) changes the last row instead of
+    adding one. That counts as a continuation: the extra text goes in as its own
+    message, which the destination merges back into the same row.
+    """
+    if text(new[: len(old)]) == text(old):
+        return new[len(old) :]
+    if not old or len(new) < len(old) or text(new[: len(old) - 1]) != text(old[:-1]):
+        return None
+    (role, before), (now_role, now, stamp) = old[-1][:2], new[len(old) - 1]
+    if role != now_role or not now.startswith(before + "\n"):
+        return None
+    return [[role, now[len(before) + 1 :], stamp]] + new[len(old) :]
+
+
+def merge(base, a, b):
+    """Join a copy whose last reply grew with one that added turns after the old reply.
+
+    This happens when a reply is copied before it finishes and the chat then
+    continues from that copy. Returns the joined rows and the side that added
+    turns, or None for a real conflict.
+    """
+    n = len(base)
+    for grown, added in ((a, b), (b, a)):
+        if (
+            n
+            and len(grown) == n
+            and len(added) > n
+            and text(added[:n]) == text(base)
+            and extension(base, grown) is not None
+        ):
+            return grown + added[n:], added
+    return None
+
+
+def filled(rows, member, source):
+    """Read a copy as if it held the full text of replies it only has the start of."""
+    rows = list(rows)
+    for key, short in member.get("gaps", {}).items():
+        i = int(key)
+        if (
+            i < min(len(rows), len(source))
+            and digest(rows[i][1].encode()) == short
+            and source[i][1].startswith(rows[i][1])
+        ):
+            rows[i] = source[i]
+    return rows
+
+
 def log(*args):
     print(utc(), *args, flush=True)
 
@@ -163,7 +215,12 @@ class Engine:
                 try:
                     data = self.st.raw(a, p)
                     rows = self.st.parse(a, sid, data)
-                    if not rows or rows[0][0] != "user" or rows[-1][0] != "assistant":
+                    if (
+                        not rows
+                        or rows[0][0] != "user"
+                        or rows[-1][0] != "assistant"
+                        or self.st.unfinished(a, data)
+                    ):
                         continue
                     g = uuid.uuid4().hex[:16]
                     members = {}
@@ -316,7 +373,9 @@ class Engine:
 
     def reconcile(self, g, x, index, now):
         members = x["members"]
-        if x["status"] == "synced" and all(
+        # A group without a title key predates title tracking. It needs one full
+        # pass even when no file changed, or a rename made before then never spreads.
+        if "title" in x and x["status"] == "synced" and all(
             m.get("stamp") == list(index[a].get(m["id"], ("missing",)))
             for a, m in members.items()
         ) and not titles.renamed_outside_files(self.codex_names, members):
@@ -324,6 +383,7 @@ class Engine:
         source = x["rows"]
         copies = {}
         seen = {}
+        explicit = set()
         for a, m in members.items():
             p = m["path"]
             entry = index[a].get(m["id"])
@@ -340,15 +400,27 @@ class Engine:
             raw = self.st.raw(a, p)
             rows, stored = self.st.read(a, m["id"], raw)
             seen[a] = titles.current(self.codex_names, a, m["id"], stored)
-            if not rows or rows[-1][0] != "assistant":
+            if titles.explicit(self.codex_names, a, m["id"], raw):
+                explicit.add(a)
+            rows = filled(rows, m, source)
+            if not rows or rows[-1][0] != "assistant" or self.st.unfinished(a, raw):
                 x["status"] = "waiting for reply"
                 return
-            if text(rows[: len(source)]) == text(source):
+            if extension(source, rows) is not None:
                 source = rows
-            elif text(source[: len(rows)]) != text(rows):
-                x.update(status="divergent history", blocked=True)
-                log(g, "conflict, no writes")
-                return
+            elif extension(rows, source) is None:
+                base = x["rows"]
+                joined = merge(base, source, rows)
+                if joined is None:
+                    x.update(status="divergent history", blocked=True)
+                    log(g, "conflict, no writes")
+                    return
+                source, added = joined
+                for b, (_, held) in [*copies.items(), (a, (raw, rows))]:
+                    if text(held) == text(added):
+                        short = digest(base[-1][1].encode())
+                        members[b].setdefault("gaps", {})[str(len(base) - 1)] = short
+                log(g, "joined a half-copied reply")
             elif len(rows) < m.get("rows", 0):
                 # Compare with what this copy held after its last write, not with the
                 # group: a failed write elsewhere must not look like a lost message.
@@ -356,18 +428,21 @@ class Engine:
                 return
             copies[a] = (raw, rows)
         x["rows"] = source
-        title = x["title"] = titles.agreed(x, seen, index)
+        title = x["title"] = titles.agreed(x, seen, index, explicit)
         self.save(g)
         waiting = []
         for a, m in members.items():
             old, rows = copies.get(a, (None, []))
-            if len(rows) < len(source):
+            rows = filled(rows, m, source)
+            delta = extension(rows, source)
+            if delta:
                 # Only a new copy carries its title in the encoding. An appended
                 # delta must stay pure turns, so a rename is written separately.
-                data = self.st.encode(a, m["id"], source[len(rows) :], title if old is None else None)
+                data = self.st.encode(a, m["id"], delta, title if old is None else None)
                 if old is not None:
                     data = join(a, old, data)
-                if text(self.st.parse(a, m["id"], data)) != text(source):
+                written = filled(self.st.parse(a, m["id"], data), m, source)
+                if text(written) != text(source):
                     raise RuntimeError("lossy conversion")
                 try:
                     self.st.put(a, m["path"], data, old)
@@ -377,7 +452,7 @@ class Engine:
                     continue
                 old = self.st.raw(a, m["path"])
                 back, stored = self.st.read(a, m["id"], old)
-                if text(back) != text(source):
+                if text(filled(back, m, source)) != text(source):
                     raise RuntimeError("readback mismatch")
                 seen[a] = titles.current(self.codex_names, a, m["id"], stored)
                 log(g, "updated", a)

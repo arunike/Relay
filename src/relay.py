@@ -604,7 +604,12 @@ def every_folder(action, value=None):
                 supervisor.choose(None if value == "all" else value.split(","))
             except ValueError as e:
                 raise SystemExit(str(e))
-        print("Syncing:", ", ".join(supervisor.active()))
+        print("Syncing:", ", ".join(supervisor.active() + ["orca"] * supervisor.syncs_orca()))
+        roots = supervisor.roots()
+        if roots is not None:
+            print("Only your Orca projects, their subfolders and worktrees:")
+            for root in roots:
+                print("   ", root)
         return
     if action.endswith("ignore-all"):
         if value:

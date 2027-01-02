@@ -46,7 +46,7 @@ fi
 agents=${agents#,}
 case "$agents" in *,*) ;; *) echo "Found only: ${agents:-none}. Relay needs at least two agents."; exit 1;; esac
 
-files="relay.py native.py titles.py launchd.py auto.py"
+files="relay.py native.py titles.py launchd.py auto.py orca.py"
 if [ -d "$dest" ]; then
   same=1
   for f in $files; do cmp -s "$src/$f" "$dest/$f" || same=0; done

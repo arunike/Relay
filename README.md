@@ -90,6 +90,11 @@ This replaces the per-folder jobs with one job. It finds every folder, including
 - To sync only some agents, run `relay.py agents-all claude,opencode`. Run `agents-all all` to include every agent again, or `agents-all` alone to see the current choice. It takes effect without a restart, and needs at least two agents.
 - An agent you leave out keeps its copies. Relay doesn’t read or write them, so deleting one there deletes nothing elsewhere. When you add the agent back, its copies catch up. A copy you deleted in the meantime is written again.
 - To leave a folder and its subfolders out, run `relay.py ignore-all <folder>`. `unignore-all <folder>` brings it back, and `ignore-all` alone lists the ignored folders.
+- Add `orca` to the app list to include the [Orca](https://orca.dev) app, for example `relay.py agents-all claude,opencode,orca`. It needs `claude`. Without `orca` in the list, Relay never reads or contacts Orca. With it:
+  - Only the projects you added to Orca sync, including their subfolders and worktrees. Relay follows when you add or remove a project. Other folders are no longer synced; their copies stay, and deleting there affects nothing elsewhere. When a folder that was synced before returns, chats created while it was left out are not copied. If the project list can’t be read, Relay keeps the last one and sends a notification.
+  - Each chat is imported into Orca once, from its Claude Code copy, after it has been quiet for ten minutes. Chats Orca already has are skipped. Orca must be running.
+  - Orca keeps the messages a chat had when it was imported; later messages don’t appear there. Deleting a chat elsewhere doesn’t remove it from Orca, and deleting it in Orca doesn’t bring it back.
+  - Chats in a subfolder of a project sync between the other apps but aren’t imported. Orca’s multi-repository task folders are not included.
 - A macOS notification appears when a chat stops syncing or cannot be read. `status-all` lists those chats with the reason, along with chats that are waiting for a reply.
 - In a folder Relay has not synced before, only chats created or continued after you turned this on are copied.
 - To see every folder, run `python3 ~/.local/opt/relay-preview/relay.py status-all`. Use Python 3.11 or newer.

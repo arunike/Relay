@@ -3,6 +3,7 @@
 import json, os, shutil, sqlite3, time
 from pathlib import Path
 
+import orca
 from native import CODEX_BUNDLED, OC, Stores
 from relay import Engine, digest, load, connect, log
 
@@ -11,6 +12,9 @@ SYSTEM_TEMP = ("/tmp", "/private/tmp", "/private/var/folders", "/var/folders")
 
 # A paused group usually clears by itself, so only report one that stays paused.
 PAUSE_PATIENCE = 600
+
+# Orca keeps the messages a chat had when it was imported, so wait until quiet.
+ORCA_IDLE = 600
 
 
 def installed_agents(home):
@@ -33,6 +37,10 @@ class Supervisor:
         self.grace = grace
         self.notify = notify
         self.paused_since = {}
+        self.aside = set()
+        self.orca_failed = False
+        self.orca_idle = self.orca_retry = ORCA_IDLE
+        self.orca_tried = {}
         self.root = self.home / ".local/share/relay-sync"
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Chats last touched before this are left alone, so turning this on
@@ -79,17 +87,102 @@ class Supervisor:
     def choose(self, only):
         if only is not None:
             only = list(dict.fromkeys(only))
-            missing = [a for a in only if a not in self.agents]
+            known = self.agents + ["orca"] * (self.home / orca.DATA).is_dir()
+            missing = [a for a in only if a not in known]
             if missing:
                 raise ValueError("Not installed or unknown: " + ", ".join(missing))
-            if len(only) < 2:
-                raise ValueError("Choose at least two agents.")
+            if len([a for a in only if a != "orca"]) < 2:
+                raise ValueError("Choose at least two agents besides orca.")
+            if "orca" in only and "claude" not in only:
+                raise ValueError("orca needs claude: Orca imports the Claude Code copy.")
         self.remember(only=only)
 
     def ignore(self, folder, ignored=True):
         folders = set(self.settings().get("ignore", []))
         folders.add(str(folder)) if ignored else folders.discard(str(folder))
         self.remember(ignore=sorted(folders))
+
+    def syncs_orca(self):
+        """Orca takes part only when you list it."""
+        return "orca" in (self.settings().get("only") or [])
+
+    def roots(self):
+        """The folders to stay within, or None for every folder."""
+        if not self.syncs_orca():
+            self.orca_failed = False
+            return None
+        last = self.settings().get("orca_folders")
+        try:
+            scratch = self.root / "tmp"
+            scratch.mkdir(exist_ok=True, mode=0o700)
+            current = sorted(map(str, orca.folders(self.home, scratch)))
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as e:
+            # Never fall back to every folder: keep to what was last read.
+            self.orca_failed = True
+            self.report("orca", e)
+            return [Path(p) for p in last or []]
+        self.orca_failed = False
+        self.errors.pop("orca", None)
+        if current != last:
+            self.remember(orca_folders=current)
+        return [Path(p) for p in current]
+
+    def open_in_orca(self, project, e):
+        """Give each synced chat one Orca chat, unless Orca already has it."""
+        now = time.time()
+        waiting = [
+            (g, x)
+            for g, x in e.state["groups"].items()
+            if not x.get("orca")
+            and not x.get("deleted")
+            and not x.get("blocked")
+            and x["status"] == "synced"
+            and x["rows"]
+            and "claude" in x["members"]
+        ]
+        if not waiting:
+            return
+        scratch = self.root / "tmp"
+        scratch.mkdir(exist_ok=True, mode=0o700)
+        held = orca.conversations(self.home, scratch)
+        for g, x in waiting:
+            copies = [*x["members"].values(), *x.get("parked", {}).values()]
+            if any(m["id"] in held for m in copies):
+                x["orca"] = "held"
+                e.save(g)
+                continue
+            m = x["members"]["claude"]
+            try:
+                idle = now - Path(m["path"]).stat().st_mtime >= self.orca_idle
+            except OSError:
+                continue
+            if not idle or now - self.orca_tried.get(g, 0) < self.orca_retry:
+                continue
+            self.orca_tried[g] = now
+            try:
+                reason = orca.open_chat(self.home, project, m["id"])
+            except OSError:
+                return  # Orca is not running.
+            if reason in (None, "conversationHeldElsewhere"):
+                x["orca"] = "held"
+                e.save(g)
+                log(g, "opened in Orca" if reason is None else "already in Orca")
+                self.errors.pop(g, None)
+            else:
+                self.report(g, ValueError("Orca refused: " + reason))
+
+    def set_aside(self, project):
+        """Stop syncing a folder so that later changes in it spread nowhere."""
+        if project in self.aside or not (self.folder(project) / "relay.sqlite").exists():
+            return
+        e = self.engines.pop(project, None) or self.open(project)
+        try:
+            if e.state["agents"]:
+                e.drop_agents(Stores(self.home, project, []))
+                log("stopped syncing", project)
+            self.aside.add(project)
+        finally:
+            e.close()
 
     def apply_agents(self, project, e):
         active = self.active()
@@ -235,6 +328,8 @@ class Supervisor:
         if not self.notify:
             return
         current = {}
+        if self.orca_failed:
+            current["orca"] = "Cannot read Orca's project list; using the last one"
         for project, e in self.engines.items():
             current.update(self.problems(project, e))
         told = set(self.settings().get("told", []))
@@ -262,18 +357,27 @@ class Supervisor:
                 found.update(p.resolve() for p in source())
             except (OSError, sqlite3.Error) as e:
                 self.report(source.__name__, e)
+        roots = self.roots()
         for project in sorted(found):
-            if not self.wanted(project):
-                if project in self.engines:
-                    self.engines.pop(project).close()
-                continue
             # One broken folder must not stop the others.
             try:
+                listed = roots is None or any(project.is_relative_to(r) for r in roots)
+                if not listed or not self.wanted(project):
+                    if project.is_dir():
+                        self.set_aside(project)
+                    continue
+                self.aside.discard(project)
                 if project not in self.engines:
                     self.engines[project] = self.open(project)
                 self.apply_agents(project, self.engines[project])
                 self.apply_deletes(self.engines[project])
                 self.engines[project].tick()
+                # Orca opens a chat only in a project or worktree folder itself.
+                if self.syncs_orca() and project in (roots or []):
+                    try:
+                        self.open_in_orca(project, self.engines[project])
+                    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as e:
+                        self.report("orca chats", e)
                 self.errors.pop(project, None)
             except BlockingIOError:
                 continue

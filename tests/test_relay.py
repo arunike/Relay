@@ -498,6 +498,56 @@ class Regressions(Base):
         self.s.put(a, m["path"], old + b"".join(json.dumps(r).encode() + b"\n" for r in kept), old)
 
 
+    def test_copilot_record_types_added_later_do_not_block_reading(self):
+        self.start()
+        p = Path(self.send("copilot"))
+        last = json.loads(p.read_bytes().splitlines()[-1])
+        extra = dict(
+            last,
+            type="session.something_new_from_an_update",
+            data=dict(urlsRevoked=[]),
+            id="0f8e7d6c-5b4a-4c3d-9e2f-1a0b9c8d7e6f",
+            parentId=last["id"],
+        )
+        p.write_bytes(p.read_bytes() + json.dumps(extra).encode() + b"\n")
+        self.assertEqual(len(self.s.parse("copilot", p.parent.name, p.read_bytes())), 2)
+
+
+    def test_copilot_side_branches_do_not_block_reading(self):
+        # Current Copilot records model activity beside the conversation chain.
+        self.start()
+        p = Path(self.send("copilot"))
+        records = [json.loads(l) for l in p.read_bytes().splitlines()]
+        side = dict(
+            records[1],
+            type="model.turn_started",
+            data=dict(kind="turn"),
+            id="1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+            parentId=None,
+        )
+        records.insert(2, side)
+        side["timestamp"] = records[1]["timestamp"]
+        write = lambda: p.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in records))
+        write()
+        self.assertEqual(len(self.s.parse("copilot", p.parent.name, p.read_bytes())), 2)
+        records[-1]["parentId"] = "9f9f9f9f-9f9f-4f9f-9f9f-9f9f9f9f9f9f"
+        write()
+        with self.assertRaises(Exception):
+            self.s.parse("copilot", p.parent.name, p.read_bytes())
+
+
+    def test_copilot_free_form_tool_input_does_not_block_reading(self):
+        self.start()
+        p = Path(self.send("copilot"))
+        records = [json.loads(l) for l in p.read_bytes().splitlines()]
+        reply = next(r for r in records if r["type"] == "assistant.message")
+        reply["data"]["toolRequests"] = [
+            dict(toolCallId="call-1", name="apply_patch", arguments="*** Begin Patch")
+        ]
+        p.write_bytes(b"".join(json.dumps(r).encode() + b"\n" for r in records))
+        self.assertEqual(len(self.s.parse("copilot", p.parent.name, p.read_bytes())), 2)
+
+
 class Isolation(Base):
     def test_same_folder_name_in_two_parents(self):
         self.start()

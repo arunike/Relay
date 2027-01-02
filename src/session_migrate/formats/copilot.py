@@ -41,101 +41,6 @@ _EMITTED_TYPES = {
     "session.compaction_complete",
     "session.binary_asset",
 }
-_KNOWN_SOURCE_TYPES = {
-    "abort",
-    "assistant.intent",
-    "assistant.message",
-    "assistant.message_delta",
-    "assistant.message_start",
-    "assistant.reasoning",
-    "assistant.reasoning_delta",
-    "assistant.streaming_delta",
-    "assistant.turn_end",
-    "assistant.turn_start",
-    "assistant.usage",
-    "auto_mode_switch.completed",
-    "auto_mode_switch.requested",
-    "capabilities.changed",
-    "command.completed",
-    "command.execute",
-    "command.queued",
-    "commands.changed",
-    "elicitation.completed",
-    "elicitation.requested",
-    "exit_plan_mode.completed",
-    "exit_plan_mode.requested",
-    "external_tool.completed",
-    "external_tool.requested",
-    "hook.end",
-    "hook.progress",
-    "hook.start",
-    "mcp.oauth_completed",
-    "mcp.oauth_required",
-    "mcp_app.tool_call_complete",
-    "model.call_failure",
-    "pending_messages.modified",
-    "permission.completed",
-    "permission.requested",
-    "sampling.completed",
-    "sampling.requested",
-    "session.autopilot_objective_changed",
-    "session.background_tasks_changed",
-    "session.binary_asset",
-    "session.canvas.closed",
-    "session.canvas.opened",
-    "session.canvas.registry_changed",
-    "session.compaction_complete",
-    "session.compaction_start",
-    "session.context_changed",
-    "session.custom_agents_updated",
-    "session.custom_notification",
-    "session.error",
-    "session.extensions.attachments_pushed",
-    "session.extensions_loaded",
-    "session.handoff",
-    "session.idle",
-    "session.info",
-    "session.mcp_server_status_changed",
-    "session.mcp_servers_loaded",
-    "session.mode_changed",
-    "session.model_change",
-    "session.permissions_changed",
-    "session.plan_changed",
-    "session.remote_steerable_changed",
-    "session.resume",
-    "session.schedule_cancelled",
-    "session.schedule_created",
-    "session.shutdown",
-    "session.skills_loaded",
-    "session.snapshot_rewind",
-    "session.start",
-    "session.task_complete",
-    "session.title_changed",
-    "session.todos_changed",
-    "session.tools_updated",
-    "session.truncation",
-    "session.usage_info",
-    "session.warning",
-    "session.workspace_file_changed",
-    "skill.invoked",
-    "subagent.completed",
-    "subagent.deselected",
-    "subagent.failed",
-    "subagent.selected",
-    "subagent.started",
-    "system.message",
-    "system.notification",
-    "tool.execution_complete",
-    "tool.execution_partial_result",
-    "tool.execution_progress",
-    "tool.execution_start",
-    "tool.user_requested",
-    "user.message",
-    "user_input.completed",
-    "user_input.requested",
-}
-
-
 @dataclass(frozen=True, slots=True)
 class ParsedCopilotSession:
     """Portable projection and source metadata from a Copilot event log."""
@@ -827,15 +732,16 @@ def _validate_source_records(records: list[dict[str, Any]], *, path: Path) -> No
         if not cwd or "\0" in cwd:
             raise SessionMigrateError("Copilot working directory context is invalid")
 
-    prior_id: str | None = None
     seen_ids: set[str] = set()
     last_time: datetime | None = None
     start_count = 0
     for index, record in enumerate(records):
         _ensure_json_bounds(record)
         record_type = string(record.get("type"))
-        if record_type not in _KNOWN_SOURCE_TYPES:
-            raise SessionMigrateError(f"unsupported Copilot source event: {record_type}")
+        # Copilot adds internal record types with updates. Only known types carry
+        # conversation, so others are checked as envelopes and otherwise ignored.
+        if not record_type:
+            raise SessionMigrateError("Copilot event type is missing")
         if record_type == "session.start":
             start_count += 1
             if index != 0:
@@ -849,9 +755,14 @@ def _validate_source_records(records: list[dict[str, Any]], *, path: Path) -> No
         if not event_id or not _is_uuid4(event_id) or event_id in seen_ids:
             raise SessionMigrateError("Copilot event IDs must be unique UUIDv4 values")
         seen_ids.add(event_id)
-        if record.get("parentId") != prior_id:
-            raise SessionMigrateError("Copilot event parent chain is not linear")
-        prior_id = event_id
+        # Newer Copilot branches off the chain for internal records, so a parent
+        # is any earlier event, and model activity may point nowhere.
+        parent = record.get("parentId")
+        if index == 0:
+            if parent is not None:
+                raise SessionMigrateError("Copilot session.start cannot have a parent")
+        elif parent not in seen_ids - {event_id} and not record_type.startswith("model."):
+            raise SessionMigrateError("Copilot event parent is not an earlier event")
         timestamp = valid_rfc3339(record.get("timestamp"))
         if not timestamp:
             raise SessionMigrateError("Copilot event timestamp is invalid")
@@ -906,12 +817,12 @@ def _validate_source_payload(record_type: str, data: dict[str, Any]) -> None:
             ):
                 raise SessionMigrateError("Copilot tool request is missing linkage")
             arguments = request.get("arguments", {})
-            if not isinstance(arguments, dict):
+            if not isinstance(arguments, (dict, str)):
                 raise SessionMigrateError("Copilot tool request arguments must be an object")
     elif record_type == "tool.execution_start":
         if not string(data.get("toolCallId")) or not string(data.get("toolName")):
             raise SessionMigrateError("Copilot tool start is missing linkage")
-        if not isinstance(data.get("arguments", {}), dict):
+        if not isinstance(data.get("arguments", {}), (dict, str)):
             raise SessionMigrateError("Copilot tool start arguments must be an object")
     elif record_type == "tool.execution_complete":
         if not string(data.get("toolCallId")) or not isinstance(data.get("success"), bool):

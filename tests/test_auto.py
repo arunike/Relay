@@ -4,7 +4,7 @@ from pathlib import Path
 os.environ.setdefault("RELAY_CODEX_BIN", "")
 import srcpath  # noqa: F401
 from auto import Supervisor
-from native import Stores, new_id, utc
+from native import Stores, join, new_id, utc
 
 AGENTS = ["claude", "codex"]
 
@@ -162,6 +162,82 @@ class Auto(unittest.TestCase):
         self.s.tick()
         self.assertEqual(len(sent), 1)
         self.assertIn("divergent history", sent[0])
+
+    def three(self):
+        self.s = Supervisor(self.home, ["claude", "codex", "copilot"], since=time.time() - 60, quiet=0, grace=0)
+        project, sid = self.chat("work")
+        self.s.tick()
+        e = self.s.engines[project]
+        return project, e, next(iter(e.state["groups"].values()))
+
+    def turn(self, e, x, agent):
+        m = x["members"][agent]
+        old = e.st.raw(agent, m["path"])
+        rows = [["user", "More", utc()], ["assistant", "Sure", utc()]]
+        e.st.put(agent, m["path"], join(agent, old, e.st.encode(agent, m["id"], rows)), old)
+
+    def count(self, e, x, agent):
+        m = x["members"].get(agent) or x["parked"][agent]
+        return len(e.st.parse(agent, m["id"], e.st.safe(agent, m["path"]).read_bytes()))
+
+    def test_excluded_app_is_left_alone_and_rejoins_without_duplicates(self):
+        project, e, x = self.three()
+        self.s.set_deletes(True)
+        self.s.choose(["claude", "copilot"])
+        self.s.tick()
+        self.assertEqual(e.state["agents"], ["claude", "copilot"])
+        self.turn(e, x, "claude")
+        self.s.tick()
+        self.assertEqual((self.count(e, x, "copilot"), self.count(e, x, "codex")), (4, 2))
+        self.s.choose(None)
+        self.s.tick()
+        self.s.tick()
+        x = next(iter(e.state["groups"].values()))
+        self.assertEqual((len(e.state["groups"]), x["status"]), (1, "synced"))
+        self.assertEqual(self.count(e, x, "codex"), 4)
+        self.assertEqual(len(e.st.scan("codex")), 1)
+
+    def test_deleting_in_an_excluded_app_deletes_nothing_else(self):
+        project, e, x = self.three()
+        self.s.set_deletes(True)
+        self.s.choose(["claude", "copilot"])
+        self.s.tick()
+        Path(x["parked"]["codex"]["path"]).unlink()
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(self.copies_of(project), {"claude": 1, "codex": 0, "copilot": 1})
+        self.s.choose(None)
+        self.s.tick()
+        self.s.tick()
+        self.assertEqual(self.copies_of(project), {"claude": 1, "codex": 1, "copilot": 1})
+
+    def copies_of(self, project):
+        st = Stores(self.home, project, ["claude", "codex", "copilot"])
+        return {a: len(st.scan(a)) for a in ["claude", "codex", "copilot"]}
+
+    def test_excluded_app_does_not_add_folders(self):
+        self.s = Supervisor(self.home, ["claude", "codex", "copilot"], since=time.time() - 60, quiet=0)
+        self.s.choose(["claude", "copilot"])
+        self.send("codex", "from-codex")
+        self.s.tick()
+        self.assertEqual(self.s.engines, {})
+
+    def test_choice_needs_two_installed_apps(self):
+        self.start(since=time.time())
+        for bad in (["claude"], ["claude", "copilot"]):
+            with self.assertRaises(ValueError):
+                self.s.choose(bad)
+
+    def test_ignored_folders_and_their_subfolders_are_not_synced(self):
+        self.start(since=time.time() - 60)
+        self.s.ignore(self.home / ".tool")
+        self.chat(".tool/bots/one")
+        work, sid = self.chat("work")
+        self.s.tick()
+        self.assertEqual(self.synced(), {work: [sid]})
+        self.s.ignore(self.home / ".tool", False)
+        self.s.tick()
+        self.assertEqual(len(self.s.engines), 2)
 
 
 if __name__ == "__main__":

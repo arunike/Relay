@@ -87,6 +87,9 @@ sh ~/Relay/scripts/install.sh --all
 This replaces the per-folder jobs with one job. It finds every folder, including subfolders and your home folder, where you use Claude Code, Codex, Copilot CLI or OpenCode. You don’t set up new folders. Folders in the system temp directory are ignored.
 
 - Every installed agent is included. When an agent is added to a folder that is already synced, the synced chats are copied to it, and its own older sessions are left alone.
+- To sync only some agents, run `relay.py agents-all claude,opencode`. Run `agents-all all` to include every agent again, or `agents-all` alone to see the current choice. It takes effect without a restart, and needs at least two agents.
+- An agent you leave out keeps its copies. Relay doesn’t read or write them, so deleting one there deletes nothing elsewhere. When you add the agent back, its copies catch up. A copy you deleted in the meantime is written again.
+- To leave a folder and its subfolders out, run `relay.py ignore-all <folder>`. `unignore-all <folder>` brings it back, and `ignore-all` alone lists the ignored folders.
 - A macOS notification appears when a chat stops syncing or cannot be read. `status-all` lists those chats with the reason, along with chats that are waiting for a reply.
 - In a folder Relay has not synced before, only chats created or continued after you turned this on are copied.
 - To see every folder, run `python3 ~/.local/opt/relay-preview/relay.py status-all`. Use Python 3.11 or newer.

@@ -202,6 +202,16 @@ class Engine:
             self.state["oc_store"] = self.st.db.stat().st_ino
         self.save()
 
+    def drop_agents(self, st):
+        """Stop reading and writing an agent. Its copies stay, set aside for a return."""
+        for x in self.state["groups"].values():
+            for a in [a for a in x["members"] if a not in st.agents]:
+                x.setdefault("parked", {})[a] = x["members"].pop(a)
+            x.pop("pending", None)
+        self.state["agents"] = st.agents
+        self.st = st
+        self.save()
+
     def add_agents(self, st, since):
         """Start syncing more agents. Their existing sessions older than since stay put."""
         added = [a for a in st.agents if a not in self.state["agents"]]
@@ -215,10 +225,17 @@ class Engine:
             if x.get("deleted") or not x["rows"]:
                 continue
             for a in added:
-                i = new_id(a)
-                x["members"][a] = dict(
-                    id=i, path=st.target(a, i, x["rows"]), sha=None, title=None
-                )
+                m = x.get("parked", {}).pop(a, None)
+                # A copy removed while set aside is written afresh. Keeping its
+                # old record would read as a deletion and spread to the others.
+                if m is None or st.absent(a, m["path"]):
+                    i = new_id(a)
+                    m = dict(id=i, path=st.target(a, i, x["rows"]), sha=None, title=None)
+                # Without a stamp the next pass rereads it and catches it up.
+                m.pop("stamp", None)
+                x["members"][a] = m
+            if not x.get("blocked"):
+                x["status"] = "new"
         self.state["ignored"] += ignored
         self.state["agents"] = st.agents
         if OC in added:
@@ -231,7 +248,8 @@ class Engine:
         known = set(self.state["ignored"])
         skipped = self.state.setdefault("skipped", {})
         for x in groups.values():
-            known.update(name(a, m["id"]) for a, m in x["members"].items())
+            for held in (x["members"], x.get("parked", {})):
+                known.update(name(a, m["id"]) for a, m in held.items())
         for a, files in index.items():
             for sid, (p, t) in files.items():
                 if name(a, sid) in known or now - t < self.state["quiet"]:
@@ -562,7 +580,7 @@ def watch(e, interval=15):
             time.sleep(interval * 4)
 
 
-def every_folder(action):
+def every_folder(action, value=None):
     from auto import Supervisor, installed_agents
 
     home = Path.home().resolve()
@@ -579,6 +597,19 @@ def every_folder(action):
         deletes = action.startswith("enable")
         supervisor.set_deletes(deletes)
         print("Deletion propagation", deletes, "for every folder")
+        return
+    if action == "agents-all":
+        if value:
+            try:
+                supervisor.choose(None if value == "all" else value.split(","))
+            except ValueError as e:
+                raise SystemExit(str(e))
+        print("Syncing:", ", ".join(supervisor.active()))
+        return
+    if action.endswith("ignore-all"):
+        if value:
+            supervisor.ignore(Path(value).expanduser().resolve(), action == "ignore-all")
+        print("Ignored folders:", ", ".join(supervisor.settings().get("ignore", [])) or "none")
         return
     for project in sorted(supervisor.registered()):
         state = load(connect(supervisor.folder(project) / "relay.sqlite"))
@@ -610,9 +641,12 @@ def main():
             "status-all",
             "enable-delete-all",
             "disable-delete-all",
+            "agents-all",
+            "ignore-all",
+            "unignore-all",
         ],
     )
-    p.add_argument("project", type=Path, nargs="?", help="not used by the -all actions")
+    p.add_argument("project", type=Path, nargs="?", help="project folder; for agents-all, a comma-separated list or 'all'")
     p.add_argument("--agents", default="claude,codex,copilot,opencode")
     p.add_argument("--id")
     p.add_argument(
@@ -622,7 +656,7 @@ def main():
     )
     args = p.parse_args()
     if args.action.endswith("-all"):
-        return every_folder(args.action)
+        return every_folder(args.action, args.project and str(args.project))
     if args.project is None:
         p.error("project is required")
     project = args.project.expanduser().resolve()

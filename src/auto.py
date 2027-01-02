@@ -71,6 +71,41 @@ class Supervisor:
             x.pop("pending", None)
         e.save()
 
+    def active(self):
+        """The installed agents you chose to sync. Without a choice, all of them."""
+        only = self.settings().get("only")
+        return [a for a in self.agents if not only or a in only]
+
+    def choose(self, only):
+        if only is not None:
+            only = list(dict.fromkeys(only))
+            missing = [a for a in only if a not in self.agents]
+            if missing:
+                raise ValueError("Not installed or unknown: " + ", ".join(missing))
+            if len(only) < 2:
+                raise ValueError("Choose at least two agents.")
+        self.remember(only=only)
+
+    def ignore(self, folder, ignored=True):
+        folders = set(self.settings().get("ignore", []))
+        folders.add(str(folder)) if ignored else folders.discard(str(folder))
+        self.remember(ignore=sorted(folders))
+
+    def apply_agents(self, project, e):
+        active = self.active()
+        current = e.state["agents"]
+        # Only your own choice removes an agent. One that looks uninstalled for
+        # a moment, such as during an upgrade, keeps syncing.
+        only = self.settings().get("only")
+        keep = [a for a in current if not only or a in only]
+        if keep != current:
+            e.drop_agents(Stores(self.home, project, keep))
+            log("removed", ", ".join(a for a in current if a not in keep), "from", project)
+        added = [a for a in active if a not in keep]
+        if added:
+            e.add_agents(Stores(self.home, project, keep + added), time.time())
+            log("added", ", ".join(added), "to", project)
+
     def folder(self, project):
         return self.root / digest(str(project).encode())[:18]
 
@@ -96,7 +131,7 @@ class Supervisor:
             copilot=(".copilot/session-state", "*/events.jsonl"),
         )
         for agent, (root, pattern) in stores.items():
-            if agent not in self.agents:
+            if agent not in self.active():
                 continue
             for p in (self.home / root).glob(pattern):
                 try:
@@ -107,7 +142,7 @@ class Supervisor:
                 except OSError:
                     continue
         db = self.home / ".local/share/opencode/opencode.db"
-        if OC in self.agents and db.is_file():
+        if OC in self.active() and db.is_file():
             con = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
             try:
                 tables = {r[0] for r in con.execute("select name from sqlite_master")}
@@ -153,6 +188,7 @@ class Supervisor:
             and project != Path("/")
             and project.is_dir()
             and not project.is_relative_to(self.root)
+            and not any(project.is_relative_to(p) for p in self.settings().get("ignore", []))
             and not any(
                 project.is_relative_to(t) and not self.home.is_relative_to(t)
                 for t in SYSTEM_TEMP
@@ -160,31 +196,22 @@ class Supervisor:
         )
 
     def open(self, project):
-        old = self.agents_for(project)
-        e = Engine(Stores(self.home, project, old), self.folder(project))
+        e = Engine(Stores(self.home, project, self.agents_for(project)), self.folder(project))
         if e.state is None:
             e.init(quiet=self.quiet, grace=self.grace, since=self.since)
             log("watching", project)
-        added = [a for a in self.agents if a not in old]
-        if added:
-            try:
-                e.add_agents(Stores(self.home, project, old + added), time.time())
-                log("added", ", ".join(added), "to", project)
-            except Exception:
-                e.close()
-                raise
         return e
 
     def agents_for(self, project):
         db = self.folder(project) / "relay.sqlite"
         if not db.exists():
-            return self.agents
+            return self.active()
         con = connect(db)
         try:
             state = load(con)
         finally:
             con.close()
-        return state["agents"] if state else self.agents
+        return state["agents"] if state else self.active()
 
     def problems(self, project, e):
         """(key, text, needs your attention now) for everything that is not syncing."""
@@ -237,11 +264,14 @@ class Supervisor:
                 self.report(source.__name__, e)
         for project in sorted(found):
             if not self.wanted(project):
+                if project in self.engines:
+                    self.engines.pop(project).close()
                 continue
             # One broken folder must not stop the others.
             try:
                 if project not in self.engines:
                     self.engines[project] = self.open(project)
+                self.apply_agents(project, self.engines[project])
                 self.apply_deletes(self.engines[project])
                 self.engines[project].tick()
                 self.errors.pop(project, None)
